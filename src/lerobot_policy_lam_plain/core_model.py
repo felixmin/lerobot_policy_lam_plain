@@ -254,17 +254,35 @@ class PlainLAMModel(nn.Module):
         action_tokens = self._prepare_action_tokens(decoded_tokens)
 
         attn_bias = self.spatial_rel_pos_bias(self.grid_h, self.grid_w, device=video.device)
-        decoder_first_frame = first_frame if first_frame.ndim == 5 else first_frame[:, 0]
-        decoder_last_frame = last_frame if last_frame.ndim == 5 else last_frame[:, 0]
+        if first_frame.ndim == 5:
+            decoder_first_frame = first_frame
+            decoder_last_frame = last_frame
+        else:
+            batch_size, view_count = first_frame.shape[:2]
+            decoder_first_frame = rearrange(first_frame, "b v c t h w -> (b v) c t h w")
+            decoder_last_frame = rearrange(last_frame, "b v c t h w -> (b v) c t h w")
+
         decoder_context = self.pixel_projection(decoder_first_frame).detach()
         video_shape = tuple(decoder_context.shape[:-1])
         pixel_context = rearrange(decoder_context, "b t h w d -> (b t) (h w) d")
         action_context = rearrange(action_tokens, "b t h w d -> (b t) (h w) d")
+        if first_frame.ndim == 6:
+            action_context = action_context.repeat_interleave(view_count, dim=0)
         decoded = self.pixel_decoder(pixel_context, video_shape=video_shape, attn_bias=attn_bias, context=action_context)
-        decoded = rearrange(decoded, "(b t) (h w) d -> b t h w d", b=video.shape[0], h=self.grid_h, w=self.grid_w)
+        decoded = rearrange(
+            decoded,
+            "(b t) (h w) d -> b t h w d",
+            b=decoder_first_frame.shape[0],
+            h=self.grid_h,
+            w=self.grid_w,
+        )
         recon = self.pixel_to_pixels(decoded)
 
-        per_sample_loss = F.mse_loss(recon, decoder_last_frame, reduction="none").mean(dim=(1, 2, 3, 4))
+        per_view_loss = F.mse_loss(recon, decoder_last_frame, reduction="none").mean(dim=(1, 2, 3, 4))
+        if first_frame.ndim == 6:
+            per_sample_loss = rearrange(per_view_loss, "(b v) -> b v", b=batch_size, v=view_count).mean(dim=1)
+        else:
+            per_sample_loss = per_view_loss
         metrics = self._build_metrics(per_sample_loss=per_sample_loss, continuous_latents=continuous_latents)
         if reduction == "none":
             return per_sample_loss, metrics
