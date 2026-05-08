@@ -51,6 +51,7 @@ class LAMPolicy(PreTrainedPolicy):
             ff_dropout=config.ff_dropout,
             code_seq_len=config.code_seq_len,
             latent_ablation=config.latent_ablation,
+            num_cameras=len(config.selected_camera_keys()),
         )
         self._train_step = 0
         self.reset()
@@ -95,10 +96,11 @@ class LAMPolicy(PreTrainedPolicy):
         }
 
     def prepare_latent_export(self, dataset_meta: Any) -> dict[str, Any]:
-        camera_key = self.config.camera_key or next(iter(self.config.image_features))
+        camera_keys = self.config.selected_camera_keys()
         delta_indices = self.config.get_observation_delta_indices_for_fps(dataset_meta.fps)
         delta_timestamps = {
             camera_key: [delta_idx / dataset_meta.fps for delta_idx in delta_indices]
+            for camera_key in camera_keys
         }
         return {
             "delta_timestamps": delta_timestamps,
@@ -108,8 +110,7 @@ class LAMPolicy(PreTrainedPolicy):
     def _extract_continuous_latents_from_video(self, video: Tensor) -> Tensor:
         model = self.lam
         video = model._normalize_video_input(video)
-        first_frame = video[:, :, :1]
-        last_frame = video[:, :, 1:]
+        first_frame, last_frame = model._split_first_last_frames(video)
         _, _, first_tokens_flat, last_tokens_flat = model._encode_frames(first_frame, last_frame)
         continuous = model._extract_continuous_latents(first_tokens_flat, last_tokens_flat)
         return continuous
@@ -160,8 +161,7 @@ class LAMPolicy(PreTrainedPolicy):
         latents = self.extract_latents_from_video(video[valid_pair], latent_format=latent_format)
         return latents, valid_pair, camera_key
 
-    def _extract_frame_pair(self, batch: dict[str, Tensor]) -> tuple[Tensor, Tensor, str]:
-        camera_key = self.config.camera_key or next(iter(self.config.image_features))
+    def _extract_single_camera_pair(self, batch: dict[str, Tensor], camera_key: str) -> tuple[Tensor, Tensor]:
         frames = batch[camera_key]
         if not torch.is_tensor(frames):
             frames = torch.as_tensor(frames)
@@ -210,7 +210,23 @@ class LAMPolicy(PreTrainedPolicy):
         else:
             valid_pair = torch.ones(pair.shape[0], device=pair.device, dtype=torch.bool)
 
-        return pair.permute(0, 2, 1, 3, 4), valid_pair, camera_key
+        return pair.permute(0, 2, 1, 3, 4), valid_pair
+
+    def _extract_frame_pair(self, batch: dict[str, Tensor]) -> tuple[Tensor, Tensor, str]:
+        camera_keys = self.config.selected_camera_keys()
+        videos = []
+        valid_pairs = []
+        for camera_key in camera_keys:
+            video, valid_pair = self._extract_single_camera_pair(batch, camera_key)
+            videos.append(video)
+            valid_pairs.append(valid_pair)
+
+        if len(videos) == 1:
+            return videos[0], valid_pairs[0], camera_keys[0]
+
+        video = torch.stack(videos, dim=1)
+        valid_pair = torch.stack(valid_pairs, dim=0).all(dim=0)
+        return video, valid_pair, ",".join(camera_keys)
 
     def _zero_loss(self) -> torch.Tensor:
         return next(self.parameters()).sum() * 0.0

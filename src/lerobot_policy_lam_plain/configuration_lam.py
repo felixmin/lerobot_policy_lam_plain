@@ -20,6 +20,7 @@ class LAMConfig(PreTrainedConfig):
     future_frames: int = 10
     future_seconds: float | None = None
     camera_key: str | None = None
+    camera_keys: tuple[str, ...] | list[str] | str | None = None
 
     normalization_mapping: dict[str, NormalizationMode] = field(
         default_factory=lambda: {
@@ -67,17 +68,37 @@ class LAMConfig(PreTrainedConfig):
         if self.code_seq_len < 1:
             raise ValueError(f"code_seq_len must be >= 1, got {self.code_seq_len}.")
 
+    def selected_camera_keys(self) -> tuple[str, ...]:
+        if self.camera_keys is None:
+            if self.camera_key is None:
+                return (next(iter(self.image_features)),)
+            return (self.camera_key,)
+
+        if isinstance(self.camera_keys, str):
+            if self.camera_keys == "all":
+                return tuple(self.image_features)
+            keys = tuple(key.strip() for key in self.camera_keys.split(",") if key.strip())
+        else:
+            keys = tuple(self.camera_keys)
+
+        if len(keys) == 0:
+            raise ValueError("camera_keys must contain at least one camera key when set.")
+        return keys
+
     def validate_features(self) -> None:
         if len(self.image_features) == 0:
             raise ValueError("LAM requires at least one visual input feature.")
 
-        if self.camera_key is None:
-            self.camera_key = next(iter(self.image_features))
-        elif self.camera_key not in self.image_features:
+        camera_keys = self.selected_camera_keys()
+        missing = [key for key in camera_keys if key not in self.image_features]
+        if missing:
             raise ValueError(
-                f"camera_key={self.camera_key!r} is not in the available image features "
-                f"{tuple(self.image_features.keys())}."
+                f"camera_keys contains unavailable image features {tuple(missing)}. "
+                f"Available image features: {tuple(self.image_features.keys())}."
             )
+
+        self.camera_keys = camera_keys
+        self.camera_key = camera_keys[0]
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(
