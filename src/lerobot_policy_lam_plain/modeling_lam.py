@@ -74,12 +74,11 @@ class LAMPolicy(PreTrainedPolicy):
 
     def _resolve_representation(self, representation: str) -> tuple[str, tuple[int, ...], str, float]:
         if representation == REPRESENTATION_CONTINUOUS_VECTORS:
-            return (
-                LATENT_FORMAT_CONTINUOUS,
-                (self.config.code_seq_len, self.config.quant_dim),
-                "float32",
-                0.0,
-            )
+            num_futures = len(self.config._selected_future_offsets())
+            shape: tuple[int, ...] = (self.config.code_seq_len, self.config.quant_dim)
+            if num_futures > 1:
+                shape = (num_futures, *shape)
+            return (LATENT_FORMAT_CONTINUOUS, shape, "float32", 0.0)
         raise ValueError(f"Unsupported representation={representation!r}.")
 
     def _representation_specs(self) -> dict[str, dict[str, Any]]:
@@ -118,7 +117,6 @@ class LAMPolicy(PreTrainedPolicy):
         continuous = model._extract_continuous_latents(first_flat, last_flat)
         if num_futures > 1:
             continuous = continuous.reshape(video.shape[0], num_futures, self.config.code_seq_len, self.config.quant_dim)
-            continuous = continuous[:, -1]
         return continuous
 
     @torch.inference_mode()
