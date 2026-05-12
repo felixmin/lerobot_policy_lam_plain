@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Any
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import NormalizationMode
@@ -18,6 +19,7 @@ class LAMConfig(PreTrainedConfig):
 
     n_obs_steps: int = 1
     future_frames: int = 10
+    future_frame_offsets: tuple[int, ...] | list[int] | str | None = None
     future_seconds: float | None = None
     camera_key: str | None = None
     camera_keys: tuple[str, ...] | list[str] | str | None = None
@@ -63,6 +65,7 @@ class LAMConfig(PreTrainedConfig):
             raise ValueError(
                 f"future_seconds must be > 0 when set, got {self.future_seconds}."
             )
+        self._selected_future_offsets()
         if self.quant_dim < 1:
             raise ValueError(f"quant_dim must be >= 1, got {self.quant_dim}.")
         if self.code_seq_len < 1:
@@ -117,14 +120,39 @@ class LAMConfig(PreTrainedConfig):
             num_decay_steps=self.scheduler_decay_steps,
         )
 
+    def _selected_future_offsets(self) -> tuple[int, ...]:
+        offsets: Any = self.future_frame_offsets
+        if offsets is None:
+            offsets = (self.future_frames,)
+        elif isinstance(offsets, str):
+            stripped = offsets.strip()
+            if stripped.startswith("[") or stripped.startswith("("):
+                stripped = stripped[1:-1]
+            offsets = tuple(int(part.strip()) for part in stripped.split(",") if part.strip())
+        else:
+            offsets = tuple(int(offset) for offset in offsets)
+
+        if len(offsets) == 0:
+            raise ValueError("future_frame_offsets must contain at least one offset when set.")
+        if any(offset < 1 for offset in offsets):
+            raise ValueError(f"future frame offsets must be >= 1, got {offsets}.")
+        return tuple(offsets)
+
     @property
     def observation_delta_indices(self) -> list[int]:
-        return [0, self.future_frames]
+        return [0, *self._selected_future_offsets()]
 
     def get_observation_delta_indices_for_fps(self, fps: float | int) -> list[int]:
+        if self.future_frame_offsets is not None:
+            return self.observation_delta_indices
         if self.future_seconds is None:
             return [0, self.future_frames]
         return [0, max(1, round(float(fps) * float(self.future_seconds)))]
+
+    def num_future_offsets(self, fps: float | int | None = None) -> int:
+        if fps is not None and self.future_frame_offsets is None and self.future_seconds is not None:
+            return 1
+        return len(self._selected_future_offsets())
 
     @property
     def action_delta_indices(self) -> None:

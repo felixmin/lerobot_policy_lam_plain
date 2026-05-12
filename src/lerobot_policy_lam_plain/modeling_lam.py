@@ -110,9 +110,15 @@ class LAMPolicy(PreTrainedPolicy):
     def _extract_continuous_latents_from_video(self, video: Tensor) -> Tensor:
         model = self.lam
         video = model._normalize_video_input(video)
-        first_frame, last_frame = model._split_first_last_frames(video)
-        _, _, first_tokens_flat, last_tokens_flat = model._encode_frames(first_frame, last_frame)
-        continuous = model._extract_continuous_latents(first_tokens_flat, last_tokens_flat)
+        _, _, first_tokens_flat, future_tokens_flat = model._encode_sequence(video)
+        num_futures = future_tokens_flat.shape[1]
+        first_exp = first_tokens_flat[:, None].expand(-1, num_futures, -1, -1)
+        first_flat = first_exp.reshape(-1, first_exp.shape[-2], first_exp.shape[-1])
+        last_flat = future_tokens_flat.reshape(-1, future_tokens_flat.shape[-2], future_tokens_flat.shape[-1])
+        continuous = model._extract_continuous_latents(first_flat, last_flat)
+        if num_futures > 1:
+            continuous = continuous.reshape(video.shape[0], num_futures, self.config.code_seq_len, self.config.quant_dim)
+            continuous = continuous[:, -1]
         return continuous
 
     @torch.inference_mode()
@@ -122,7 +128,7 @@ class LAMPolicy(PreTrainedPolicy):
             return {
                 "labels_by_name": {
                     REPRESENTATION_CONTINUOUS_VECTORS: torch.empty(
-                        (0, self.config.code_seq_len, self.config.quant_dim),
+                        (0, *self._resolve_representation(REPRESENTATION_CONTINUOUS_VECTORS)[1]),
                         device=video.device,
                         dtype=torch.float32,
                     )
@@ -153,7 +159,7 @@ class LAMPolicy(PreTrainedPolicy):
         video, valid_pair, camera_key = self._extract_frame_pair(batch)
         if not bool(valid_pair.any().item()):
             empty = torch.empty(
-                (0, self.config.code_seq_len, self.config.quant_dim),
+                (0, *self._resolve_representation(REPRESENTATION_CONTINUOUS_VECTORS)[1]),
                 device=video.device,
                 dtype=torch.float32,
             )
@@ -161,38 +167,40 @@ class LAMPolicy(PreTrainedPolicy):
         latents = self.extract_latents_from_video(video[valid_pair], latent_format=latent_format)
         return latents, valid_pair, camera_key
 
-    def _extract_single_camera_pair(self, batch: dict[str, Tensor], camera_key: str) -> tuple[Tensor, Tensor]:
+    def _extract_single_camera_sequence(self, batch: dict[str, Tensor], camera_key: str) -> tuple[Tensor, Tensor]:
         frames = batch[camera_key]
         if not torch.is_tensor(frames):
             frames = torch.as_tensor(frames)
 
-        if frames.ndim != 5:
-            raise ValueError(f"Expected batched frame pairs for {camera_key!r}, got shape {tuple(frames.shape)}.")
+        num_frames = len(self.config.observation_delta_indices)
 
-        if frames.shape[1] == 2 and frames.shape[2] == 3:
-            pair = frames
-        elif frames.shape[1] == 2 and frames.shape[-1] == 3:
-            pair = frames.permute(0, 1, 4, 2, 3)
-        elif frames.shape[2] == 2 and frames.shape[1] == 3:
-            pair = frames.permute(0, 2, 1, 3, 4)
+        if frames.ndim != 5:
+            raise ValueError(f"Expected batched frame sequences for {camera_key!r}, got shape {tuple(frames.shape)}.")
+
+        if frames.shape[1] == num_frames and frames.shape[2] == 3:
+            sequence = frames
+        elif frames.shape[1] == num_frames and frames.shape[-1] == 3:
+            sequence = frames.permute(0, 1, 4, 2, 3)
+        elif frames.shape[2] == num_frames and frames.shape[1] == 3:
+            sequence = frames.permute(0, 2, 1, 3, 4)
         else:
             raise ValueError(
-                f"Unsupported frame pair layout for {camera_key!r}: expected [B,2,C,H,W], [B,2,H,W,C], "
-                f"or [B,C,2,H,W], got {tuple(frames.shape)}."
+                f"Unsupported frame sequence layout for {camera_key!r}: expected [B,{num_frames},C,H,W], "
+                f"[B,{num_frames},H,W,C], or [B,C,{num_frames},H,W], got {tuple(frames.shape)}."
             )
 
-        pair = pair.to(device=self.config.device)
-        if pair.dtype == torch.uint8:
-            pair = pair.to(torch.float32) / 255.0
+        sequence = sequence.to(device=self.config.device)
+        if sequence.dtype == torch.uint8:
+            sequence = sequence.to(torch.float32) / 255.0
         else:
-            pair = pair.to(torch.float32)
-            if pair.max().item() > 1.5:
-                pair = pair / 255.0
+            sequence = sequence.to(torch.float32)
+            if sequence.max().item() > 1.5:
+                sequence = sequence / 255.0
 
-        if tuple(pair.shape[-2:]) != tuple(self.config.image_size):
-            b, t, c, h, w = pair.shape
-            pair = F.interpolate(
-                pair.reshape(b * t, c, h, w),
+        if tuple(sequence.shape[-2:]) != tuple(self.config.image_size):
+            b, t, c, h, w = sequence.shape
+            sequence = F.interpolate(
+                sequence.reshape(b * t, c, h, w),
                 size=self.config.image_size,
                 mode="bilinear",
                 align_corners=False,
@@ -203,21 +211,23 @@ class LAMPolicy(PreTrainedPolicy):
             is_pad = batch[is_pad_key]
             if not torch.is_tensor(is_pad):
                 is_pad = torch.as_tensor(is_pad)
-            is_pad = is_pad.to(device=pair.device, dtype=torch.bool)
-            if is_pad.ndim != 2 or is_pad.shape[1] != 2:
-                raise ValueError(f"Expected {is_pad_key!r} to have shape [B,2], got {tuple(is_pad.shape)}.")
-            valid_pair = (~is_pad[:, 0]) & (~is_pad[:, 1])
+            is_pad = is_pad.to(device=sequence.device, dtype=torch.bool)
+            if is_pad.ndim != 2 or is_pad.shape[1] != num_frames:
+                raise ValueError(
+                    f"Expected {is_pad_key!r} to have shape [B,{num_frames}], got {tuple(is_pad.shape)}."
+                )
+            valid_pair = ~is_pad.any(dim=1)
         else:
-            valid_pair = torch.ones(pair.shape[0], device=pair.device, dtype=torch.bool)
+            valid_pair = torch.ones(sequence.shape[0], device=sequence.device, dtype=torch.bool)
 
-        return pair.permute(0, 2, 1, 3, 4), valid_pair
+        return sequence.permute(0, 2, 1, 3, 4), valid_pair
 
     def _extract_frame_pair(self, batch: dict[str, Tensor]) -> tuple[Tensor, Tensor, str]:
         camera_keys = self.config.selected_camera_keys()
         videos = []
         valid_pairs = []
         for camera_key in camera_keys:
-            video, valid_pair = self._extract_single_camera_pair(batch, camera_key)
+            video, valid_pair = self._extract_single_camera_sequence(batch, camera_key)
             videos.append(video)
             valid_pairs.append(valid_pair)
 
