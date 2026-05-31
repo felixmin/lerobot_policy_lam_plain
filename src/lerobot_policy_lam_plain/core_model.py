@@ -308,7 +308,9 @@ class PlainLAMModel(nn.Module):
         decoded = rearrange(decoded, "(b t) (h w) d -> b t h w d", b=first_bkv.shape[0], h=self.grid_h, w=self.grid_w)
         recon = self.pixel_to_pixels(decoded)
 
-        per_pair_loss = F.mse_loss(recon, future_bkv, reduction="none").mean(dim=(1, 2, 3, 4))
+        # Huber/smooth-L1 recon loss instead of MSE: robust to large per-pixel outliers,
+        # which may yield smoother, more linearly-probeable latents (same absolute-future target).
+        per_pair_loss = F.smooth_l1_loss(recon, future_bkv, reduction="none", beta=0.1).mean(dim=(1, 2, 3, 4))
         if is_multiview:
             per_sample_loss = rearrange(per_pair_loss, "(b k v) -> b k v", b=batch_size, k=num_futures, v=view_count).mean(dim=(1, 2))
         else:
