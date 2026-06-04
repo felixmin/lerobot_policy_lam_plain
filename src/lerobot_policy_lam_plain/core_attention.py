@@ -187,7 +187,10 @@ class Attention(nn.Module):
             bias = bias.masked_fill(causal_mask, -torch.finfo(q.dtype).max)
 
         dropout_p = self.attn_dropout.p if self.training else 0.0
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=dropout_p, scale=self.scale)
+        # SDPA/FlashAttention requires the attn_mask last dim contiguous (masked_fill/pad break it).
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=bias.contiguous(), dropout_p=dropout_p, scale=self.scale
+        )
         out = rearrange(out, "b h n d -> b n (h d)")
         return self.to_out(out)
 
