@@ -43,6 +43,7 @@ class LAMConfig(PreTrainedConfig):
     dim_head: int = 64
     heads: int = 16
     channels: int = 3
+    compile_model: bool = False
     attn_dropout: float = 0.0
     ff_dropout: float = 0.0
     latent_ablation: str = "none"

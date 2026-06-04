@@ -1,8 +1,8 @@
-# huber_recon_mfseq
+# sdpa_compile_mfseq
 
-Base variant: `two_future_mfseq_multiview`
+Base variant: `huber_recon_mfseq_multiview`
 
-Inspired by: `idea_library/experiment_cards/001_view_dropout.md`
+Inspired by: `idea_library/research_backlog.md`
 
 ## Hypothesis
 

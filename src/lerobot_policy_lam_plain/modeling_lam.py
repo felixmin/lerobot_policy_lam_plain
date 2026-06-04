@@ -53,6 +53,9 @@ class LAMPolicy(PreTrainedPolicy):
             latent_ablation=config.latent_ablation,
             num_cameras=len(config.selected_camera_keys()),
         )
+        if getattr(config, "compile_model", False):
+            # torch.compile for speed (user directive): first-step latency spike, then faster steps.
+            self.lam = torch.compile(self.lam)
         self._train_step = 0
         self.reset()
 
