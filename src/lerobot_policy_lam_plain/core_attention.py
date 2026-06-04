@@ -175,21 +175,27 @@ class Attention(nn.Module):
         # semantics, attn_bias, padding mask, and causal+ALiBi. 2-4x faster, lower memory (raises OOM ceiling).
         i = q.shape[-2]
         j = k.shape[-2]
-        bias = torch.zeros((1, self.heads, i, j), device=device, dtype=q.dtype)
+        b = q.shape[0]
+        bias = None
         if exists(attn_bias):
-            bias = bias + F.pad(attn_bias, (self.num_null_kv, 0), value=0.0)
+            bias = F.pad(attn_bias, (self.num_null_kv, 0), value=0.0)
+            bias = bias.expand(b, self.heads, i, j).clone()
         if exists(mask):
+            if bias is None:
+                bias = torch.zeros((b, self.heads, i, j), device=device, dtype=q.dtype)
             mask_b = rearrange(F.pad(mask, (self.num_null_kv, 0), value=True), "b j -> b 1 1 j")
             bias = bias.masked_fill(~mask_b, -torch.finfo(q.dtype).max)
         if self.causal:
+            if bias is None:
+                bias = torch.zeros((b, self.heads, i, j), device=device, dtype=q.dtype)
             bias = bias + self.rel_pos_bias(torch.zeros((1, self.heads, i, j), device=device))
             causal_mask = torch.ones((i, j), device=device, dtype=torch.bool).triu(j - i + 1)
             bias = bias.masked_fill(causal_mask, -torch.finfo(q.dtype).max)
 
         dropout_p = self.attn_dropout.p if self.training else 0.0
-        # SDPA/FlashAttention requires the attn_mask last dim contiguous (masked_fill/pad break it).
+        attn_mask = bias.contiguous() if bias is not None else None
         out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=bias.contiguous(), dropout_p=dropout_p, scale=self.scale
+            q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, scale=self.scale
         )
         out = rearrange(out, "b h n d -> b n (h d)")
         return self.to_out(out)
