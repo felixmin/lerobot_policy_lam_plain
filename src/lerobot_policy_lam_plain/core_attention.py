@@ -1,4 +1,5 @@
 import math
+from functools import reduce
 
 import torch
 import torch.nn.functional as F
@@ -16,6 +17,81 @@ def default(value, default_value):
 
 def l2norm(tensor: torch.Tensor) -> torch.Tensor:
     return F.normalize(tensor, dim=-1)
+
+
+def apply_rotary_emb(x: torch.Tensor, theta: torch.Tensor) -> torch.Tensor:
+    out_dtype = x.dtype
+    dtype = reduce(torch.promote_types, (x.dtype, theta.dtype, torch.float32))
+    rotary_dim = theta.shape[-1]
+    if rotary_dim * 2 > x.shape[-1]:
+        raise ValueError(f"RoPE dimension {rotary_dim} is too large for head dimension {x.shape[-1]}.")
+
+    x1, x2, x3 = x[..., :rotary_dim], x[..., rotary_dim : rotary_dim * 2], x[..., rotary_dim * 2 :]
+    x1, x2, theta = x1.to(dtype), x2.to(dtype), theta.to(dtype)
+    cos, sin = torch.cos(theta), torch.sin(theta)
+    y1 = x1 * cos - x2 * sin
+    y2 = x2 * cos + x1 * sin
+    return torch.cat((y1.to(out_dtype), y2.to(out_dtype), x3), dim=-1)
+
+
+def centers(start: float, stop: float, num: int, *, dtype: torch.dtype | None, device: torch.device) -> torch.Tensor:
+    edges = torch.linspace(start, stop, num + 1, dtype=dtype, device=device)
+    return (edges[:-1] + edges[1:]) / 2
+
+
+def make_axial_pos_1d(
+    length: int,
+    *,
+    dtype: torch.dtype | None = None,
+    device: torch.device,
+) -> torch.Tensor:
+    return torch.arange(length, dtype=dtype, device=device).unsqueeze(-1)
+
+
+def make_axial_pos_2d(
+    height: int,
+    width: int,
+    *,
+    dtype: torch.dtype | None = None,
+    device: torch.device,
+) -> torch.Tensor:
+    h_pos = centers(-1.0, 1.0, height, dtype=dtype, device=device)
+    w_pos = centers(-1.0, 1.0, width, dtype=dtype, device=device)
+    grid = torch.stack(torch.meshgrid(h_pos, w_pos, indexing="ij"), dim=-1)
+    return rearrange(grid, "h w c -> (h w) c")
+
+
+class AxialRoPE1D(nn.Module):
+    def __init__(self, dim_head: int, heads: int, theta: float = 100.0):
+        super().__init__()
+        if dim_head % 2 != 0:
+            raise ValueError(f"dim_head must be divisible by 2 for 1D RoPE, got {dim_head}.")
+
+        num_freqs = heads * dim_head // 4
+        freqs = 1.0 / (theta ** (torch.arange(num_freqs).float() / num_freqs))
+        self.freqs = nn.Parameter(freqs.view(dim_head // 4, heads).T.contiguous(), requires_grad=False)
+
+    def forward(self, positions: torch.Tensor) -> torch.Tensor:
+        return positions[..., None, 0:1] * self.freqs.to(positions.dtype)
+
+
+class AxialRoPE2D(nn.Module):
+    def __init__(self, dim_head: int, heads: int):
+        super().__init__()
+        if dim_head % 4 != 0:
+            raise ValueError(f"dim_head must be divisible by 4 for 2D RoPE, got {dim_head}.")
+
+        num_freqs = heads * dim_head // 8
+        min_freq = math.pi
+        max_freq = 10.0 * math.pi
+        freqs = torch.linspace(math.log(min_freq), math.log(max_freq), num_freqs + 1)[:-1].exp()
+        freqs = torch.stack([freqs] * 2)
+        self.freqs = nn.Parameter(freqs.view(2, dim_head // 8, heads).mT.contiguous(), requires_grad=False)
+
+    def forward(self, positions: torch.Tensor) -> torch.Tensor:
+        theta_h = positions[..., None, 0:1] * self.freqs[0].to(positions.dtype)
+        theta_w = positions[..., None, 1:2] * self.freqs[1].to(positions.dtype)
+        return torch.cat((theta_h, theta_w), dim=-1)
 
 
 class LayerNorm(nn.Module):
@@ -123,11 +199,15 @@ class Attention(nn.Module):
         norm_context: bool = True,
         dropout: float = 0.0,
         scale: int = 8,
+        backend: str = "sdpa",
     ):
         super().__init__()
+        if backend not in {"eager", "sdpa"}:
+            raise ValueError(f"Unsupported attention backend={backend!r}.")
         self.heads = heads
         self.causal = causal
         self.scale = scale
+        self.backend = backend
         inner_dim = dim_head * heads
         dim_context = default(dim_context, dim)
 
@@ -152,6 +232,7 @@ class Attention(nn.Module):
         mask: torch.Tensor | None = None,
         context: torch.Tensor | None = None,
         attn_bias: torch.Tensor | None = None,
+        rotary_emb: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch, device = x.shape[0], x.device
         if exists(context):
@@ -169,10 +250,28 @@ class Attention(nn.Module):
         q, k = map(l2norm, (q, k))
         q = q * self.q_scale
         k = k * self.k_scale
+        if exists(rotary_emb):
+            q = apply_rotary_emb(q, rotary_emb)
+            k = apply_rotary_emb(k, rotary_emb)
 
-        # SDPA / FlashAttention (modernization for SPEED): build the combined additive bias mask, then
-        # use F.scaled_dot_product_attention with our cosine-attn scale. Preserves QK-norm + scale=8
-        # semantics, attn_bias, padding mask, and causal+ALiBi. 2-4x faster, lower memory (raises OOM ceiling).
+        if self.backend == "eager":
+            sim = einsum("b h i d, b h j d -> b h i j", q, k) * self.scale
+            i, j = sim.shape[-2:]
+            if exists(attn_bias):
+                sim = sim + F.pad(attn_bias, (self.num_null_kv, 0), value=0.0)
+            if exists(mask):
+                mask = rearrange(F.pad(mask, (self.num_null_kv, 0), value=True), "b j -> b 1 1 j")
+                sim = sim.masked_fill(~mask, -torch.finfo(sim.dtype).max)
+            if self.causal:
+                sim = sim + self.rel_pos_bias(sim)
+                causal_mask = torch.ones((i, j), device=device, dtype=torch.bool).triu(j - i + 1)
+                sim = sim.masked_fill(causal_mask, -torch.finfo(sim.dtype).max)
+
+            attn = self.attn_dropout(sim.softmax(dim=-1))
+            out = einsum("b h i j, b h j d -> b h i d", attn, v)
+            out = rearrange(out, "b h n d -> b n (h d)")
+            return self.to_out(out)
+
         i = q.shape[-2]
         j = k.shape[-2]
         b = q.shape[0]
@@ -256,6 +355,7 @@ class Transformer(nn.Module):
         has_cross_attn: bool = False,
         attn_dropout: float = 0.0,
         ff_dropout: float = 0.0,
+        attention_backend: str = "sdpa",
     ):
         super().__init__()
         self.layers = nn.ModuleList([])
@@ -270,6 +370,7 @@ class Transformer(nn.Module):
                             heads=heads,
                             causal=causal,
                             dropout=attn_dropout,
+                            backend=attention_backend,
                         ),
                         Attention(
                             dim=dim,
@@ -279,6 +380,7 @@ class Transformer(nn.Module):
                             causal=False,
                             num_null_kv=attn_num_null_kv,
                             dropout=attn_dropout,
+                            backend=attention_backend,
                         )
                         if has_cross_attn
                         else None,
@@ -296,11 +398,12 @@ class Transformer(nn.Module):
         context: torch.Tensor | None = None,
         self_attn_mask: torch.Tensor | None = None,
         cross_attn_context_mask: torch.Tensor | None = None,
+        rotary_emb: torch.Tensor | None = None,
     ) -> torch.Tensor:
         for peg, self_attn, cross_attn, ff in self.layers:
             if exists(peg):
                 x = peg(x, shape=video_shape) + x
-            x = self_attn(x, attn_bias=attn_bias, mask=self_attn_mask) + x
+            x = self_attn(x, attn_bias=attn_bias, mask=self_attn_mask, rotary_emb=rotary_emb) + x
             if exists(cross_attn) and exists(context):
                 x = cross_attn(x, context=context, mask=cross_attn_context_mask) + x
             x = ff(x) + x

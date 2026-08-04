@@ -49,13 +49,28 @@ class LAMPolicy(PreTrainedPolicy):
             channels=config.channels,
             attn_dropout=config.attn_dropout,
             ff_dropout=config.ff_dropout,
+            attention_backend=config.attention_backend,
             code_seq_len=config.code_seq_len,
             latent_ablation=config.latent_ablation,
             num_cameras=len(config.selected_camera_keys()),
+            dino_model_name=getattr(config, "dino_model_name", None),
+            dino_freeze=getattr(config, "dino_freeze", True),
+            dual_view_augmentation=config.dual_view_augmentation,
+            dual_view_aug_probability=config.dual_view_aug_probability,
+            dual_view_aug_brightness=config.dual_view_aug_brightness,
+            dual_view_aug_contrast=config.dual_view_aug_contrast,
+            dual_view_aug_saturation=config.dual_view_aug_saturation,
+            dual_view_aug_gamma=config.dual_view_aug_gamma,
+            dual_view_aug_hue=config.dual_view_aug_hue,
+            dual_view_aug_sharpness=config.dual_view_aug_sharpness,
+            dual_view_aug_noise_std=config.dual_view_aug_noise_std,
+            dual_view_aug_blur_sigma=config.dual_view_aug_blur_sigma,
+            dual_view_aug_max_translate_px=config.dual_view_aug_max_translate_px,
+            dual_view_aug_debug_prints=config.dual_view_aug_debug_prints,
         )
         if getattr(config, "compile_model", False):
             # torch.compile for speed (user directive): first-step latency spike, then faster steps.
-            self.lam = torch.compile(self.lam)
+            self.lam = torch.compile(self.lam, mode=config.compile_mode)
         self._train_step = 0
         self.reset()
 

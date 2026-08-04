@@ -43,10 +43,32 @@ class LAMConfig(PreTrainedConfig):
     dim_head: int = 64
     heads: int = 16
     channels: int = 3
+    attention_backend: str = "sdpa"
     compile_model: bool = False
+    compile_mode: str = "reduce-overhead"
     attn_dropout: float = 0.0
     ff_dropout: float = 0.0
     latent_ablation: str = "none"
+
+    # Visual tokenizer selector. None (default) -> learned patch-projection tokenizer
+    # (identical to the unmodified package). When set to a HF model id (e.g.
+    # "facebook/dinov3-vits16-pretrain-lvd1689m") the encoder tokenizer is replaced by
+    # frozen DINOv3 features + a learned downsampler (see core_dino.DinoTokenEncoder).
+    dino_model_name: str | None = None
+    dino_freeze: bool = True
+
+    dual_view_augmentation: bool = False
+    dual_view_aug_probability: float = 1.0
+    dual_view_aug_brightness: tuple[float, float] = (0.9, 1.1)
+    dual_view_aug_contrast: tuple[float, float] = (0.9, 1.1)
+    dual_view_aug_saturation: tuple[float, float] = (1.0, 1.0)
+    dual_view_aug_gamma: tuple[float, float] = (1.0, 1.0)
+    dual_view_aug_hue: tuple[float, float] = (0.0, 0.0)
+    dual_view_aug_sharpness: tuple[float, float] = (1.0, 1.0)
+    dual_view_aug_noise_std: tuple[float, float] = (0.0, 0.0)
+    dual_view_aug_blur_sigma: tuple[float, float] = (0.0, 0.0)
+    dual_view_aug_max_translate_px: int = 0
+    dual_view_aug_debug_prints: int = 0
 
     optimizer_lr: float = 1e-4
     optimizer_betas: tuple[float, float] = (0.9, 0.999)
@@ -71,6 +93,49 @@ class LAMConfig(PreTrainedConfig):
             raise ValueError(f"quant_dim must be >= 1, got {self.quant_dim}.")
         if self.code_seq_len < 1:
             raise ValueError(f"code_seq_len must be >= 1, got {self.code_seq_len}.")
+        if self.attention_backend not in {"eager", "sdpa"}:
+            raise ValueError(
+                f"attention_backend must be 'eager' or 'sdpa', got {self.attention_backend!r}."
+            )
+        if not 0.0 <= self.dual_view_aug_probability <= 1.0:
+            raise ValueError(
+                "dual_view_aug_probability must be in [0, 1], "
+                f"got {self.dual_view_aug_probability}."
+            )
+        self._validate_range("dual_view_aug_brightness", self.dual_view_aug_brightness)
+        self._validate_range("dual_view_aug_contrast", self.dual_view_aug_contrast)
+        self._validate_range("dual_view_aug_saturation", self.dual_view_aug_saturation)
+        self._validate_range("dual_view_aug_gamma", self.dual_view_aug_gamma)
+        self._validate_hue_range("dual_view_aug_hue", self.dual_view_aug_hue)
+        self._validate_range("dual_view_aug_sharpness", self.dual_view_aug_sharpness)
+        self._validate_range("dual_view_aug_noise_std", self.dual_view_aug_noise_std)
+        self._validate_range("dual_view_aug_blur_sigma", self.dual_view_aug_blur_sigma)
+        if self.dual_view_aug_max_translate_px < 0:
+            raise ValueError(
+                "dual_view_aug_max_translate_px must be >= 0, "
+                f"got {self.dual_view_aug_max_translate_px}."
+            )
+        if self.dual_view_aug_debug_prints < 0:
+            raise ValueError(
+                "dual_view_aug_debug_prints must be >= 0, "
+                f"got {self.dual_view_aug_debug_prints}."
+            )
+
+    @staticmethod
+    def _validate_range(name: str, value: tuple[float, float]) -> None:
+        if len(value) != 2:
+            raise ValueError(f"{name} must contain exactly two values, got {value}.")
+        low, high = float(value[0]), float(value[1])
+        if low < 0.0 or high < low:
+            raise ValueError(f"{name} must satisfy 0 <= low <= high, got {value}.")
+
+    @staticmethod
+    def _validate_hue_range(name: str, value: tuple[float, float]) -> None:
+        if len(value) != 2:
+            raise ValueError(f"{name} must contain exactly two values, got {value}.")
+        low, high = float(value[0]), float(value[1])
+        if low < -0.5 or high > 0.5 or high < low:
+            raise ValueError(f"{name} must satisfy -0.5 <= low <= high <= 0.5, got {value}.")
 
     def selected_camera_keys(self) -> tuple[str, ...]:
         if self.camera_keys is None:
